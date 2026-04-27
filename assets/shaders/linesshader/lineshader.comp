@@ -1,0 +1,195 @@
+#version 450
+
+// 结构体定义 
+struct Vertex {
+    vec2 pos; vec2 texCoord; uint objectID; float segmentLength;
+};
+struct LineComputeTask {
+    uint rawVertexOffset; uint vertexCount; uint outputVertexOffset; uint outputIndexOffset;
+    float lineWidth; uint stipplePattern; float stippleFactor; uint hasHalo;
+    uint hasRoundCaps; uint isLoop; uint isLines; float totalLineLength; 
+    uint objectID; 
+};
+
+// Push Constant 
+layout(push_constant) uniform ComputePushConstants {
+    uint taskCount;
+};
+
+// 缓冲绑定 
+layout(binding = 0) readonly buffer RawVertexData { vec2 raw_vertices[]; };
+layout(binding = 1) readonly buffer LineTaskList { LineComputeTask tasks[]; };
+layout(binding = 2) buffer GeneratedVertexBuffer { Vertex gen_vertices[]; };
+layout(binding = 3) buffer GeneratedIndexBuffer { uint gen_indices[]; };
+layout(binding = 4) readonly buffer RawDistanceData { float raw_distances[]; };
+
+layout (local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+const float haloSize = 10.0;
+
+vec2 calculate_miter(vec2 p_prev, vec2 p_current, vec2 p_next) {
+    vec2 dir_in = p_current - p_prev;
+    vec2 dir_out = p_next - p_current;
+
+    if (length(dir_in) > 1e-6) dir_in = normalize(dir_in); else dir_in = vec2(0);
+    if (length(dir_out) > 1e-6) dir_out = normalize(dir_out); else dir_out = vec2(0);
+
+    if (length(dir_in) < 1e-6) dir_in = dir_out;
+    if (length(dir_out) < 1e-6) dir_out = dir_in;
+
+    vec2 normal_in = vec2(-dir_in.y, dir_in.x);
+    vec2 normal_out = vec2(-dir_out.y, dir_out.x);
+
+    vec2 miter_vec = normal_in + normal_out;
+    if (length(miter_vec) > 1e-6) {
+        miter_vec = normalize(miter_vec);
+        float miter_dot = dot(miter_vec, normal_out);
+        if (abs(miter_dot) > 1e-6) {
+            miter_vec /= miter_dot;
+        }
+    } else {
+        miter_vec = normal_out;
+    }
+    return miter_vec;
+}
+
+
+void main() {
+    uint global_segment_index = gl_GlobalInvocationID.x;
+
+    // --- 1. 找到该段所属的 LineComputeTask  ---
+    uint segments_in_task = 0;
+    uint accumulated_segments = 0;
+    uint num_tasks = taskCount; 
+    uint task_idx = num_tasks;
+
+    for (uint i = 0; i < num_tasks; ++i) {
+        uint count = tasks[i].vertexCount;
+
+        if (tasks[i].isLines == 1) { 
+            segments_in_task = count / 2;
+        } else { 
+            segments_in_task = (tasks[i].isLoop == 1) ? count : (count > 0 ? count - 1 : 0);
+        }
+
+        if (global_segment_index < accumulated_segments + segments_in_task) {
+            task_idx = i;
+            break;
+        }
+        accumulated_segments += segments_in_task;
+    }
+
+    if (task_idx >= num_tasks) return;
+    LineComputeTask task = tasks[task_idx];
+    if (task.vertexCount < 2) return;
+    uint local_segment_index = global_segment_index - accumulated_segments;
+
+    // --- 2. 获取构建该段所需的顶点  ---
+    uint i_prev, i0, i1, i_next;
+    if (task.isLines == 1) { 
+        i0     = local_segment_index * 2;
+        i1     = i0 + 1;
+        i_prev = i0; // 钳制，用于计算平直的 Miter (法线)
+        i_next = i1; // 钳制，用于计算平直的 Miter (法线)
+    }
+    else if (task.isLoop == 1) { 
+        i0     = local_segment_index;
+        i1     = (i0 + 1) % task.vertexCount;
+        i_prev = (i0 + task.vertexCount - 1) % task.vertexCount;
+        i_next = (i1 + 1) % task.vertexCount;
+    } else { 
+        i0 = local_segment_index;
+        i1 = i0 + 1;
+        i_prev = (i0 == 0) ? i0 : i0 - 1;
+        i_next = (i1 >= task.vertexCount - 1) ? i1 : i1 + 1;
+    }
+    
+    vec2 p_prev = raw_vertices[task.rawVertexOffset + i_prev].xy;
+    vec2 p0     = raw_vertices[task.rawVertexOffset + i0].xy;
+    vec2 p1     = raw_vertices[task.rawVertexOffset + i1].xy;
+    vec2 p_next = raw_vertices[task.rawVertexOffset + i_next].xy;
+    
+    // --- 3. 计算 Miter 向量和半径 ---
+    vec2 miter0 = calculate_miter(p_prev, p0, p1);
+    vec2 miter1 = calculate_miter(p0, p1, p_next);
+
+    float totalLineWidth = task.lineWidth;
+    if (task.hasHalo == 1) {
+        totalLineWidth += haloSize * 2.0;
+    }
+
+    float radius = totalLineWidth * 0.5;
+
+    // --- 4. 计算四个顶点的最终位置 ---
+    vec2 pos_v0_left  = p0 - miter0 * radius;
+    vec2 pos_v0_right = p0 + miter0 * radius;
+    vec2 pos_v1_left  = p1 - miter1 * radius;
+    vec2 pos_v1_right = p1 + miter1 * radius;
+
+    // --- 5. 填充 Vertex 结构体 ---
+    Vertex v0_left, v0_right, v1_left, v1_right;
+    float dist0_world;
+    float dist1_world;
+    float seg_len;
+
+    if (task.isLines == 1) { 
+        dist0_world = 0.0;
+        dist1_world = length(p1 - p0);
+        seg_len = dist1_world;
+    } else { 
+        dist0_world = raw_distances[task.rawVertexOffset + i0];
+        dist1_world = raw_distances[task.rawVertexOffset + i1];
+        if (task.isLoop == 1 && i1 == 0) {
+            dist1_world = task.totalLineLength;
+        }
+        seg_len = task.totalLineLength;
+    }
+    
+    vec2 seg_dir = p1 - p0;
+    if (length(seg_dir) > 1e-6) {
+        seg_dir = normalize(seg_dir);
+    } else {
+        seg_dir = vec2(1.0, 0.0);
+    }
+
+    // UV 偏移计算和应用方式
+    float u_offset0 = dot(-miter0 * radius, seg_dir);
+    float u_offset1 = dot(-miter1 * radius, seg_dir);
+
+    v0_left.texCoord  = vec2(dist0_world + u_offset0, -totalLineWidth * 0.5);
+    v0_right.texCoord = vec2(dist0_world - u_offset0, +totalLineWidth * 0.5);
+    v1_left.texCoord  = vec2(dist1_world + u_offset1, -totalLineWidth * 0.5);
+    v1_right.texCoord = vec2(dist1_world - u_offset1, +totalLineWidth * 0.5);
+
+    v0_left.pos  = pos_v0_left;
+    v0_right.pos = pos_v0_right;
+    v1_left.pos  = pos_v1_left;
+    v1_right.pos = pos_v1_right;
+    
+    // 将从任务中获取的 objectID 写入所有生成的顶点 
+    uint id = task.objectID;
+    v0_left.objectID  = id;
+    v0_right.objectID = id;
+    v1_left.objectID  = id;
+    v1_right.objectID = id;
+
+    v0_left.segmentLength  = seg_len;
+    v0_right.segmentLength = seg_len;
+    v1_left.segmentLength  = seg_len;
+    v1_right.segmentLength = seg_len;
+
+    // --- 6. 写入输出缓冲区 ---
+    uint vtx_base_idx = task.outputVertexOffset + local_segment_index * 4;
+    gen_vertices[vtx_base_idx + 0] = v0_left;
+    gen_vertices[vtx_base_idx + 1] = v0_right;
+    gen_vertices[vtx_base_idx + 2] = v1_left;
+    gen_vertices[vtx_base_idx + 3] = v1_right;
+    
+    uint idx_base_idx = task.outputIndexOffset + local_segment_index * 6;
+    gen_indices[idx_base_idx + 0] = vtx_base_idx + 0;
+    gen_indices[idx_base_idx + 1] = vtx_base_idx + 2;
+    gen_indices[idx_base_idx + 2] = vtx_base_idx + 1;
+    gen_indices[idx_base_idx + 3] = vtx_base_idx + 1;
+    gen_indices[idx_base_idx + 4] = vtx_base_idx + 2;
+    gen_indices[idx_base_idx + 5] = vtx_base_idx + 3;
+}

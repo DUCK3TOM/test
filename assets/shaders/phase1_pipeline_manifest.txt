@@ -1,0 +1,15 @@
+# Phase-1 Vulkan SC shader manifest (AOT)
+# key=value
+
+SOLID_VERT=assets/shaders/solidshader/vert.spv
+SOLID_FRAG=assets/shaders/solidshader/frag.spv
+
+LINE_VERT=assets/shaders/linesshader/vert.spv
+LINE_FRAG=assets/shaders/linesshader/frag.spv
+LINE_COMP=assets/shaders/linesshader/comp.spv
+
+TEXTURE_VERT=assets/shaders/solidshader/vert.spv
+TEXTURE_FRAG=assets/shaders/textureshader/frag.spv
+
+GRADIENT_FRAG=assets/shaders/gradientshader/frag.spv
+FONT_FRAG=assets/shaders/fontshader/font.spv

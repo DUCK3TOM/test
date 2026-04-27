@@ -1,0 +1,94 @@
+#需求的最低cmake程序版本
+cmake_minimum_required(VERSION 3.12)
+
+#本工程的名字
+project(Vulkan)
+
+#本工程支持的C++版本
+set(CMAKE_CXX_STANDARD 17)
+
+# 供 Cursor/VS Code C++ 扩展与 clangd 使用（Ninja 生成 compile_commands.json）
+set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
+
+file(GLOB ASSETS "./assets")
+file(COPY ${ASSETS} DESTINATION ${CMAKE_BINARY_DIR})
+
+#向项目中加入一个全局的预编译宏
+add_definitions (-DDEBUG)
+
+# 设置 Vulkan SDK 路径（根据您的实际安装路径修改）
+set(VULKAN_SDK_PATH "D:/vulkan")
+
+# 包含目录（全局）
+include_directories(
+    ${CMAKE_CURRENT_SOURCE_DIR}
+    ${VULKAN_SDK_PATH}/Include
+    ${CMAKE_CURRENT_SOURCE_DIR}/thirdparty/include
+)
+
+# 库目录（全局）
+link_directories(
+    ${VULKAN_SDK_PATH}/Lib
+    ${CMAKE_CURRENT_SOURCE_DIR}/thirdparty/libs
+)
+
+# 核心库：不直接链接 glfw3（桌面宿主依赖从核心库剥离）
+set(OGLX_CORE_SRCS
+    oglx/device/OglxMemoryPool.cpp
+    # API 层
+    oglx/api/sgl_api.cpp
+    # 核心状态层
+    oglx/core/OglxStateTracker.cpp
+    oglx/core/OglxMatrixStack.cpp
+    oglx/core/OglxResourceTable.cpp
+    oglx/core/OglxSglContext.cpp
+    # 几何构建层
+    oglx/geometry/OglxFrameBuilder.cpp
+    oglx/geometry/OglxTessellator.cpp
+    oglx/geometry/OglxArcGenerator.cpp
+    oglx/geometry/OglxBezierGenerator.cpp
+    oglx/geometry/OglxPathBuilder.cpp
+    oglx/geometry/OglxGeometryAssembler.cpp
+    oglx/text/OglxTextEngine.cpp
+    # 渲染器层
+    oglx/renderer/OglxRenderer.cpp
+    oglx/renderer/OglxBufferManager.cpp
+    oglx/renderer/OglxDescriptorManager.cpp
+    oglx/renderer/OglxCommandRecorder.cpp
+    # Vulkan SC 后端
+    oglx/vksc/VkscPipelineLibrary.cpp
+    oglx/vksc/VkscRenderPassManager.cpp
+    oglx/vksc/VkscComputeDispatch.cpp
+    oglx/vksc/OglxVulkanSubmitter.cpp
+)
+add_library(oglx_core STATIC ${OGLX_CORE_SRCS})
+target_link_libraries(oglx_core vulkan-1.lib)
+
+# 桌面验证宿主：负责窗口/surface/swapchain 生命周期
+set(OGLX_DEMO_HOST_SRCS
+    oglx/device/OglxDevice.cpp
+    oglx/platform/DesktopHostBootstrap.cpp
+    oglx/platform/GlfwWindowHost.cpp
+    oglx/platform/OglxDemoPfdResources.cpp
+    oglx/platform/GlfwSwapchainPresentation.cpp
+    oglx/platform/VulkanStudyDemoRunner.cpp
+)
+add_library(oglx_demo_host STATIC ${OGLX_DEMO_HOST_SRCS})
+target_link_libraries(oglx_demo_host oglx_core glfw3.lib vulkan-1.lib)
+
+# Demo 可执行程序
+add_executable(VulkanStudy main.cpp demo_vulkan_study.cpp)
+target_link_libraries(VulkanStudy oglx_core oglx_demo_host glfw3.lib vulkan-1.lib)
+
+if (MSVC)
+    foreach(flag_var CMAKE_CXX_FLAGS CMAKE_CXX_FLAGS_DEBUG CMAKE_CXX_FLAGS_RELEASE CMAKE_CXX_FLAGS_RELWITHDEBINFO CMAKE_CXX_FLAGS_MINSIZEREL)
+        if (DEFINED ${flag_var})
+            string(REPLACE "/EHsc" "" ${flag_var} "${${flag_var}}")
+            string(REPLACE "/GR"   "" ${flag_var} "${${flag_var}}")
+        endif()
+    endforeach()
+    # Safety-critical baseline: disable exceptions and RTTI.
+    target_compile_options(oglx_core PRIVATE /EHs-c- /GR- /utf-8 /wd4530 /wd4267)
+    target_compile_options(oglx_demo_host PRIVATE /EHs-c- /GR- /utf-8 /wd4530 /wd4267)
+    target_compile_options(VulkanStudy PRIVATE /EHs-c- /GR- /utf-8 /wd4530 /wd4267)
+endif()
